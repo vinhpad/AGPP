@@ -70,8 +70,9 @@ class Appr(Inc_Learning_Appr):
     def __init__(self, model, device, nepochs=200, lr=0.05, lr_min=1e-4, lr_factor=3, lr_patience=5, clipgrad=1,
                  momentum=0, wd=0, multi_softmax=False, wu_nepochs=0, wu_lr_factor=1, nnet="resnet18", patience=5, fix_bn=False, eval_on_train=False,
                  logger=None, N=10000, alpha=1., lr_backbone=0.01, lr_adapter=0.01, beta=1., distillation="projected", use_224=False, S=64, dump=False, rotation=False, distiller="linear", adapter="linear", criterion="proxy-nca", lamb=10, tau=2, smoothing=0., sval_fraction=0.95,
-                 adaptation_strategy="full", pretrained_net=False, normalize=False, shrink=0., multiplier=32, classifier="bayes", 
-                 gamma_supcon=1.0, supcon_tau=0.07, samples_per_class=10):
+                 adaptation_strategy="full", pretrained_net=False, normalize=False, shrink=0., multiplier=32, classifier="bayes",
+                 gamma_supcon=1.0, supcon_tau=0.07, samples_per_class=10,
+                 gamma_sep=0.5, sep_margin=10.0):
         super(Appr, self).__init__(model, device, nepochs, lr, lr_min, lr_factor, lr_patience, clipgrad, momentum, wd,
                                    multi_softmax, wu_nepochs, wu_lr_factor, fix_bn, eval_on_train, logger,
                                    exemplars_dataset=None)
@@ -94,6 +95,12 @@ class Appr(Inc_Learning_Appr):
         self.gamma_supcon = gamma_supcon
         self.supcon_tau = supcon_tau
         self.samples_per_class = samples_per_class
+        # Inter-Class Separation Regularization (paper Sec. 3.2)
+        self.gamma_sep = gamma_sep
+        self.sep_margin = sep_margin
+        self._sep_means = None
+        self._sep_covs = None
+        self._sep_counts = None
 
         if nnet == "vit":
             state_dict = torch.load("dino_deitsmall16_pretrain.pth")
@@ -171,7 +178,11 @@ class Appr(Inc_Learning_Appr):
         parser.add_argument('--gamma-supcon', help='Weight of supervised contrastive loss (supcon) using pseudo-prototypes', type=float, default=1.0)
         parser.add_argument('--supcon-tau', help='Temperature for supervised contrastive loss', type=float, default=0.07)
         parser.add_argument('--samples-per-class', help='Number of pseudo-prototype samples per class for supcon', type=int, default=10)
-        
+
+        ## inter-class separation regularization (new SL)
+        parser.add_argument('--gamma-sep', help='Weight of the inter-class separation loss (0 disables it)', type=float, default=0.5)
+        parser.add_argument('--sep-margin', help='Squared-Mahalanobis margin m for the separation hinge loss', type=float, default=10.0)
+
         return parser.parse_known_args(args)
 
     def train_loop(self, t, trn_loader, val_loader):
@@ -255,6 +266,11 @@ class Appr(Inc_Learning_Appr):
         optimizer, lr_scheduler = self.get_optimizer(parameters_dict if self.pretrained else parameters, t, self.wd)
 
         for epoch in range(self.nepochs):
+            # Rebuild the per-class running statistics used by the separation loss at the
+            # start of every epoch, so the regulariser keeps an informative gradient on
+            # the backbone throughout training (paper Eq. 5-6 streaming estimate).
+            if t > 0 and self.gamma_sep > 0.0:
+                self._reset_sep_stats(t)
             train_loss, train_kd_loss, valid_loss, valid_kd_loss = [], [], [], []
             train_ac, train_determinant = [], []
             train_hits, val_hits, train_total, val_total = 0, 0, 0, 0
@@ -287,6 +303,14 @@ class Appr(Inc_Learning_Appr):
                 if self.alpha > 0:
                     ac, det = loss_ac(features, self.beta)
                     total_loss += self.alpha * ac
+
+                # Inter-Class Separation Regularization (paper Eq. 5-10): keep the Gaussian
+                # means of all classes seen so far apart in the *current* feature space via
+                # a hinge on their pooled-Mahalanobis distance. Used for t > 0 only, matching
+                # the training procedure (the initial task is trained with L_CE + L_AC).
+                if t > 0 and self.gamma_sep > 0.0:
+                    sep_loss = self.compute_separation_loss(features, targets, t)
+                    total_loss = total_loss + self.gamma_sep * sep_loss
 
                 # Supervised contrastive loss using pseudo-prototypes from memorized Gaussians
                 if t > 0 and self.gamma_supcon > 0.0:
@@ -367,6 +391,88 @@ class Appr(Inc_Learning_Appr):
 
         if self.distillation == "logit":
             self.heads.append(criterion.head)
+
+    def _reset_sep_stats(self, t):
+        """(Re)initialise the per-class running statistics for the inter-class separation
+        loss. Old-class slots are seeded from the memorised Gaussians and held fixed
+        (exemplar-free: no data to update them); current-task slots start empty and are
+        rebuilt from the minibatches of the current epoch."""
+        n_seen = self.task_offset[t + 1]
+        self._sep_means = torch.zeros((n_seen, self.S), device=self.device)
+        self._sep_covs = torch.zeros((n_seen, self.S, self.S), device=self.device)
+        self._sep_counts = torch.zeros((n_seen,), device=self.device)
+        n_old = self.task_offset[t]
+        if n_old > 0:
+            self._sep_means[:n_old] = self.means.detach().clone()
+            self._sep_covs[:n_old] = self.covs.detach().clone()
+
+    def compute_separation_loss(self, features, targets, t):
+        """Inter-Class Separation Regularization (paper Sec. 3.2, Eq. 5-10).
+
+        Maintains a moving-average mean/covariance per class in the current feature space,
+        pools the covariances, and penalises pairs of class means whose squared (pooled-)
+        Mahalanobis distance falls below the margin ``self.sep_margin``:
+
+            mu_c    <- (1 - f) mu_c + f * xbar_c,  f = n_b / (n_c + n_b)     (Eq. 5)
+            Sigma_c <- ((n_c-1) Sigma_c + (n_b-1) Sigma_batch)/(n_c+n_b-2)   (Eq. 6)
+            Sigma_pooled = mean_c Sigma_c + eps * I                          (Eq. 7)
+            A = M Sigma_pooled^{-1} M^T,  D2_ij = A_ii + A_jj - 2 A_ij        (Eq. 8)
+            L_sep = mean_{i<j} ReLU(m - D2_ij)                               (Eq. 9)
+
+        ``features`` are the current minibatch features (differentiable) and ``targets``
+        the task-local labels (already offset by -task_offset[t]). Current-task class means
+        flow gradients to the backbone; old-class means act as fixed anchors.
+        """
+        n_seen = self.task_offset[t + 1]
+        if n_seen < 2:
+            return torch.tensor(0., device=self.device)
+        n_old = self.task_offset[t]
+        abs_targets = targets + n_old
+        # drop any rotation pseudo-classes (only real classes have memorised stats)
+        real = abs_targets < n_seen
+        abs_targets, feats = abs_targets[real], features[real]
+
+        diff_means = {}  # class id -> differentiable mean used in the loss this batch
+        for c in torch.unique(abs_targets).tolist():
+            feats_c = feats[abs_targets == c]
+            n_b = feats_c.shape[0]
+            xbar = feats_c.mean(0)
+            n_c = float(self._sep_counts[c])
+            frac = n_b / (n_c + n_b)
+            prev_mean = self._sep_means[c].clone()
+            mu = (1.0 - frac) * prev_mean + frac * xbar          # Eq. 5 (keeps grad via xbar)
+            diff_means[c] = mu
+            self._sep_means[c] = mu.detach()
+            if n_b >= 2:
+                cov_b = torch.cov(feats_c.T)
+                denom = n_c + n_b - 2.0
+                if n_c < 1.0:
+                    new_cov = cov_b
+                elif denom > 0.0:
+                    new_cov = ((n_c - 1.0) * self._sep_covs[c] + (n_b - 1.0) * cov_b) / denom  # Eq. 6
+                else:
+                    new_cov = self._sep_covs[c]
+                self._sep_covs[c] = new_cov.detach()
+            self._sep_counts[c] += n_b
+
+        # classes usable this step: all old classes (fixed anchors) + current ones seen so far
+        valid = [c for c in range(n_seen) if c < n_old or float(self._sep_counts[c]) > 0.0]
+        if len(valid) < 2:
+            return torch.tensor(0., device=self.device)
+        means = torch.stack([diff_means[c] if c in diff_means else self._sep_means[c]
+                             for c in valid], dim=0)                          # (V, S)
+        pooled = self._sep_covs[valid].mean(0) + 1e-6 * torch.eye(self.S, device=self.device)  # Eq. 7
+        try:
+            A = means @ torch.linalg.solve(pooled, means.t())                # M Sigma^{-1} M^T, Eq. 8
+        except Exception:
+            return torch.tensor(0., device=self.device)
+        d = torch.diagonal(A)
+        d2 = torch.clamp(d.unsqueeze(1) + d.unsqueeze(0) - 2.0 * A, min=0.0)  # D2_ij, Eq. 8
+        iu = torch.triu_indices(len(valid), len(valid), offset=1, device=self.device)
+        loss = torch.clamp(self.sep_margin - d2[iu[0], iu[1]], min=0.0).mean()  # Eq. 9
+        if not torch.isfinite(loss):
+            return torch.tensor(0., device=self.device)
+        return loss
 
     @torch.no_grad()
     def create_distributions(self, t, trn_loader, val_loader, num_classes_in_t):
