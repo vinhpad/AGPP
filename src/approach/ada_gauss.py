@@ -101,6 +101,7 @@ class Appr(Inc_Learning_Appr):
         self._sep_means = None
         self._sep_covs = None
         self._sep_counts = None
+        self._sep_active_frac = 0.0  # fraction of class pairs violating the margin (for logging)
 
         if nnet == "vit":
             state_dict = torch.load("dino_deitsmall16_pretrain.pth")
@@ -181,7 +182,7 @@ class Appr(Inc_Learning_Appr):
 
         ## inter-class separation regularization (new SL)
         parser.add_argument('--gamma-sep', help='Weight of the inter-class separation loss (0 disables it)', type=float, default=0.5)
-        parser.add_argument('--sep-margin', help='Squared-Mahalanobis margin m for the separation hinge loss', type=float, default=10.0)
+        parser.add_argument('--sep-margin', help='Squared-Mahalanobis margin m for the separation hinge loss', type=float, default=35.0)
 
         return parser.parse_known_args(args)
 
@@ -273,6 +274,7 @@ class Appr(Inc_Learning_Appr):
                 self._reset_sep_stats(t)
             train_loss, train_kd_loss, valid_loss, valid_kd_loss = [], [], [], []
             train_ac, train_determinant = [], []
+            train_sep, train_supcon, train_sep_active = [], [], []
             train_hits, val_hits, train_total, val_total = 0, 0, 0, 0
             self.model.train()
             criterion.train()
@@ -311,6 +313,8 @@ class Appr(Inc_Learning_Appr):
                 if t > 0 and self.gamma_sep > 0.0:
                     sep_loss = self.compute_separation_loss(features, targets, t)
                     total_loss = total_loss + self.gamma_sep * sep_loss
+                    train_sep.append(float(sep_loss))
+                    train_sep_active.append(self._sep_active_frac)
 
                 # Supervised contrastive loss using pseudo-prototypes from memorized Gaussians
                 if t > 0 and self.gamma_supcon > 0.0:
@@ -336,6 +340,7 @@ class Appr(Inc_Learning_Appr):
                         labels_all = torch.cat([abs_targets, pseudo_labels], dim=0)
                         supcon_val = supcon_loss(z_all, labels_all, self.supcon_tau)
                         total_loss = total_loss + self.gamma_supcon * supcon_val
+                        train_supcon.append(float(supcon_val))
                             
                 total_loss.backward()
                 torch.nn.utils.clip_grad_norm_(parameters, 1)
@@ -385,9 +390,25 @@ class Appr(Inc_Learning_Appr):
             train_ac = sum(train_ac) / len(train_ac)
             train_acc = train_hits / train_total
             val_acc = val_hits / val_total
+            train_sep = sum(train_sep) / len(train_sep) if train_sep else 0.0
+            train_supcon = sum(train_supcon) / len(train_supcon) if train_supcon else 0.0
+            train_sep_active = sum(train_sep_active) / len(train_sep_active) if train_sep_active else 0.0
 
             print(f"Epoch: {epoch} Train: {train_loss:.2f} KD: {train_kd_loss:.3f} Acc: {100 * train_acc:.2f} Singularity: {train_ac:.3f} Det: {train_determinant:.5f} "
+                  f"Sep: {train_sep:.3f}({train_sep_active:.2f}) SupCon: {train_supcon:.3f} "
                   f"Val: {valid_loss:.2f} KD: {valid_kd_loss:.3f} Acc: {100 * val_acc:.2f}")
+
+            # Stream backbone metrics to the active loggers (disk / tensorboard / wandb).
+            step = epoch + 1
+            for name, value in (("loss", train_loss), ("kd", train_kd_loss), ("acc", 100 * train_acc),
+                                ("singularity", train_ac), ("det", train_determinant),
+                                ("sep", train_sep), ("sep_active", train_sep_active),
+                                ("supcon", train_supcon), ("lr", optimizer.param_groups[0]['lr'])):
+                self.logger.log_scalar(task=t, iter=step, name=name, value=value, group="backbone")
+            if val_total > 1:  # validation actually ran this epoch (epoch % 10 == 9)
+                self.logger.log_scalar(task=t, iter=step, name="loss", value=valid_loss, group="valid")
+                self.logger.log_scalar(task=t, iter=step, name="kd", value=valid_kd_loss, group="valid")
+                self.logger.log_scalar(task=t, iter=step, name="acc", value=100 * val_acc, group="valid")
 
         if self.distillation == "logit":
             self.heads.append(criterion.head)
@@ -469,7 +490,17 @@ class Appr(Inc_Learning_Appr):
         d = torch.diagonal(A)
         d2 = torch.clamp(d.unsqueeze(1) + d.unsqueeze(0) - 2.0 * A, min=0.0)  # D2_ij, Eq. 8
         iu = torch.triu_indices(len(valid), len(valid), offset=1, device=self.device)
-        loss = torch.clamp(self.sep_margin - d2[iu[0], iu[1]], min=0.0).mean()  # Eq. 9
+        # margin-normalised hinge: bounded in [0, 1] so the magnitude is decoupled from the
+        # (large, squared-Mahalanobis-unit) margin value and stays comparable to L_CE. The
+        # margin now only sets the threshold; gamma_sep alone controls the relative weight.
+        viol = torch.clamp(1.0 - d2[iu[0], iu[1]] / self.sep_margin, min=0.0)  # Eq. 9
+        # Average over the *violating* pairs only. The D2 distribution is bimodal: most pairs
+        # are well-separated, frozen old-vs-old anchors (no gradient) whose zeros would dilute
+        # a plain .mean() toward 0 as more old classes accumulate. Normalising by the violation
+        # count keeps the magnitude (and gradient) stable regardless of how many far pairs exist.
+        n_viol = (viol > 0).sum().clamp(min=1)
+        loss = viol.sum() / n_viol
+        self._sep_active_frac = float((viol > 0).sum()) / max(iu.shape[1], 1)  # for logging
         if not torch.isfinite(loss):
             return torch.tensor(0., device=self.device)
         return loss
