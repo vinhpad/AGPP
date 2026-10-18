@@ -27,6 +27,9 @@ class ExperimentLogger:
     def log_figure(self, name, iter, figure, curtime=None):
         pass
 
+    def log_arrays(self, name, step, **arrays):
+        pass
+
     def save_model(self, state_dict, task):
         pass
 
@@ -68,6 +71,10 @@ class MultiLogger(ExperimentLogger):
             curtime = datetime.now()
         for l in self.loggers:
             l.log_figure(name, iter, figure, curtime)
+
+    def log_arrays(self, name, step, **arrays):
+        for l in self.loggers:
+            l.log_arrays(name, step, **arrays)
 
     def save_model(self, state_dict, task):
         if self.save_models:

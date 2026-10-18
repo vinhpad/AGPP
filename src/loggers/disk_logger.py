@@ -52,6 +52,10 @@ class Logger(ExperimentLogger):
         figure.savefig(os.path.join(self.exp_path, 'figures',
                                     '{}_{}-{}.pdf'.format(name, iter, curtime.strftime("%Y-%m-%d-%H-%M-%S"))))
 
+    def log_arrays(self, name, step, **arrays):
+        np.savez_compressed(os.path.join(self.exp_path, 'results', '{}-t{}-{}.npz'.format(name, step, self.begin_time_str)),
+                            **arrays)
+
     def save_model(self, state_dict, task):
         torch.save(state_dict, os.path.join(self.exp_path, "models", "task{}.ckpt".format(task)))
 

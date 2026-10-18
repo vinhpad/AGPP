@@ -287,6 +287,7 @@ def main(argv=None):
         #     continue
 
         # Test
+        step_preds = []
         for u in range(t + 1):
             trn_loader_copy = copy.deepcopy(trn_loader[u])
             trn_loader_copy.dataset.transform = val_loader[0].dataset.transform
@@ -300,6 +301,9 @@ def main(argv=None):
                                                                  100 * train_acc_tag[t, u], 100 * train_forg_tag[t, u]))
 
             test_loss, acc_taw[t, u], acc_tag[t, u] = appr.eval(u, tst_loader[u])
+            preds = getattr(appr, 'last_eval_predictions', None)
+            if preds is not None:
+                step_preds.append(dict(preds, task=np.full(len(preds['targets']), u)))
             if u < t:
                 forg_taw[t, u] = acc_taw[:t, u].max(0) - acc_taw[t, u]
                 forg_tag[t, u] = acc_tag[:t, u].max(0) - acc_tag[t, u]
@@ -325,6 +329,10 @@ def main(argv=None):
             aux = np.tril(np.repeat([[tdata[1] for tdata in taskcla[:max_task]]], max_task, axis=0))
             logger.log_result((acc_taw * aux).sum(1) / aux.sum(1), name="wavg_accs_taw", step=t)
             logger.log_result((acc_tag * aux).sum(1) / aux.sum(1), name="wavg_accs_tag", step=t)
+
+        # Per-sample test predictions of this step, for the intra- vs inter-task error analysis
+        if step_preds:
+            logger.log_arrays('preds', t, **{k: np.concatenate([p[k] for p in step_preds]) for k in step_preds[0]})
 
         # Last layer analysis
         if args.last_layer_analysis:

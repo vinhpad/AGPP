@@ -1,10 +1,14 @@
+import bisect
 import copy
 import random
+import time
 import torch
 import torch.nn.functional as F
 import numpy as np
 
 from argparse import ArgumentParser
+from collections import defaultdict
+from contextlib import contextmanager
 from itertools import compress
 from torch import nn
 import torch.utils
@@ -64,6 +68,33 @@ class AttentionAdapter(nn.Module):
         adapted_features = old_features + scaling_factors * adjustments
         return adapted_features
 
+
+class PhaseProfiler:
+    """Wall-clock time and peak GPU memory of each training phase, logged under the 'profile' group."""
+    def __init__(self, device, logger):
+        self.cuda = torch.cuda.is_available() and "cuda" in str(device)
+        self.logger = logger
+
+    def sync(self):
+        if self.cuda:
+            torch.cuda.synchronize()
+
+    @contextmanager
+    def phase(self, t, name):
+        self.sync()
+        if self.cuda:
+            torch.cuda.reset_peak_memory_stats()
+        start = time.perf_counter()
+        yield
+        self.sync()
+        elapsed = time.perf_counter() - start
+        alloc = torch.cuda.max_memory_allocated() / 2 ** 30 if self.cuda else 0.0
+        reserved = torch.cuda.max_memory_reserved() / 2 ** 30 if self.cuda else 0.0
+        for key, value in (("time_s", elapsed), ("peak_alloc_gb", alloc), ("peak_reserved_gb", reserved)):
+            self.logger.log_scalar(task=t, iter=0, name=f"{name}_{key}", value=value, group="profile")
+        print(f"[profile] task {t} {name}: {elapsed:.1f} s, peak alloc {alloc:.2f} GB, peak reserved {reserved:.2f} GB")
+
+
 class Appr(Inc_Learning_Appr):
     """Class implementing AdaGauss algorithm"""
 
@@ -72,7 +103,8 @@ class Appr(Inc_Learning_Appr):
                  logger=None, N=10000, alpha=1., lr_backbone=0.01, lr_adapter=0.01, beta=1., distillation="projected", use_224=False, S=64, dump=False, rotation=False, distiller="linear", adapter="linear", criterion="proxy-nca", lamb=10, tau=2, smoothing=0., sval_fraction=0.95,
                  adaptation_strategy="full", pretrained_net=False, normalize=False, shrink=0., multiplier=32, classifier="bayes",
                  gamma_supcon=1.0, supcon_tau=0.07, samples_per_class=10,
-                 gamma_sep=0.5, sep_margin=10.0):
+                 gamma_sep=0.5, sep_margin=10.0, diagnostics=True, save_class_stats=False, sep_monitor=False,
+                 sep_exact_cov=False):
         super(Appr, self).__init__(model, device, nepochs, lr, lr_min, lr_factor, lr_patience, clipgrad, momentum, wd,
                                    multi_softmax, wu_nepochs, wu_lr_factor, fix_bn, eval_on_train, logger,
                                    exemplars_dataset=None)
@@ -102,6 +134,14 @@ class Appr(Inc_Learning_Appr):
         self._sep_covs = None
         self._sep_counts = None
         self._sep_active_frac = 0.0  # fraction of class pairs violating the margin (for logging)
+        self._sep_covs_exact = None  # exact streaming covariances, kept next to the Eq. 6 estimate when needed
+        self._sep_task_of = None  # task id of every class seen so far
+        self._sep_extra = {}  # per-step separation statistics for logging (intra/inter split, Eq. 6 error)
+        self.sep_monitor = sep_monitor
+        self.sep_exact_cov = sep_exact_cov
+        self.diagnostics = diagnostics
+        self.save_class_stats = save_class_stats
+        self.profiler = PhaseProfiler(device, logger)
 
         if nnet == "vit":
             state_dict = torch.load("dino_deitsmall16_pretrain.pth")
@@ -183,6 +223,12 @@ class Appr(Inc_Learning_Appr):
         ## inter-class separation regularization (new SL)
         parser.add_argument('--gamma-sep', help='Weight of the inter-class separation loss (0 disables it)', type=float, default=0.5)
         parser.add_argument('--sep-margin', help='Squared-Mahalanobis margin m for the separation hinge loss', type=float, default=35.0)
+        parser.add_argument('--sep-monitor', help='Also log the Eq. 6 approximation error, and track the separation statistics when --gamma-sep is 0 (no gradient is added then)', action='store_true', default=False)
+        parser.add_argument('--sep-exact-cov', help='Use the exact streaming covariance update instead of the pooled approximation of Eq. 6', action='store_true', default=False)
+
+        ## analysis output
+        parser.add_argument('--no-diagnostics', dest='diagnostics', help='Skip the per-task diagnostics (singular values, covariance norms, Mahalanobis, adaptation error). Faster, but they consume the random stream, so results differ slightly from runs with diagnostics', action='store_false')
+        parser.add_argument('--save-class-stats', help='After each task, save class means and pooled covariances (evaluation-split features and memorized Gaussians)', action='store_true', default=False)
 
         return parser.parse_known_args(args)
 
@@ -194,27 +240,36 @@ class Appr(Inc_Learning_Appr):
         self.old_model = copy.deepcopy(self.model)
         self.old_model.eval()
         self.task_offset.append(num_classes_in_t + self.task_offset[-1])
+        self.logger.log_scalar(task=t, iter=0, name="n_seen_classes", value=self.task_offset[-1], group="profile")
         print("### Training backbone ###")
         # state_dict = torch.load(f"../ckpts/model_{t}.pth")
         # self.model.load_state_dict(state_dict, strict=True)
-        self.train_backbone(t, trn_loader, val_loader, num_classes_in_t)
+        with self.profiler.phase(t, "backbone"):
+            self.train_backbone(t, trn_loader, val_loader, num_classes_in_t)
         if self.dump:
             torch.save(self.model.state_dict(), f"{self.logger.exp_path}/model_{t}.pth")
         if t > 0 and self.adaptation_strategy != "none":
             print("### Adapting prototypes ###")
-            self.adapt_distributions(t, trn_loader, val_loader)
+            with self.profiler.phase(t, "adapter"):
+                old_means, old_covs = self.adapt_distributions(t, trn_loader, val_loader)
+            if self.diagnostics:
+                with self.profiler.phase(t, "diag_adaptation"):
+                    self.print_adaptation_error(old_means, old_covs, trn_loader, val_loader)
         print("### Creating new prototypes ###\n")
-        self.create_distributions(t, trn_loader, val_loader, num_classes_in_t)
+        with self.profiler.phase(t, "distributions"):
+            self.create_distributions(t, trn_loader, val_loader, num_classes_in_t)
 
-        # Calculate inverted covariances for evaluation with mahalanobis
-        covs = self.covs.clone()
-        print(f"Cov matrix det: {torch.linalg.det(covs)}")
-        for i in range(covs.shape[0]):
-            print(f"Rank for class {i}: {torch.linalg.matrix_rank(self.covs_raw[i], tol=0.01)}, {torch.linalg.matrix_rank(self.covs[i], tol=0.01)}")
-            covs[i] = self.shrink_cov(covs[i], 3)
-        if self.is_normalization:
-            covs = self.norm_cov(covs)
-        self.covs_inverted = torch.inverse(covs)
+            # Calculate inverted covariances for evaluation with mahalanobis
+            covs = self.covs.clone()
+            if self.diagnostics:
+                print(f"Cov matrix det: {torch.linalg.det(covs)}")
+            for i in range(covs.shape[0]):
+                if self.diagnostics:
+                    print(f"Rank for class {i}: {torch.linalg.matrix_rank(self.covs_raw[i], tol=0.01)}, {torch.linalg.matrix_rank(self.covs[i], tol=0.01)}")
+                covs[i] = self.shrink_cov(covs[i], 3)
+            if self.is_normalization:
+                covs = self.norm_cov(covs)
+            self.covs_inverted = torch.inverse(covs)
 
         # sampled_protos_norms = []
         # for c in range(self.means.shape[0]):
@@ -232,10 +287,14 @@ class Appr(Inc_Learning_Appr):
         if self.classifier == "linear":
             self.train_linear_head(t)
 
-        self.check_singular_values(t, val_loader)
-        self.print_singular_values()
-        self.print_covs(trn_loader, val_loader)
-        self.print_mahalanobis(t)
+        if self.diagnostics:
+            with self.profiler.phase(t, "diagnostics"):
+                self.check_singular_values(t, val_loader)
+                self.print_singular_values()
+                self.print_covs(trn_loader, val_loader)
+                self.print_mahalanobis(t)
+        if self.save_class_stats:
+            self.log_class_stats(t)
 
     def train_backbone(self, t, trn_loader, val_loader, num_classes_in_t):
         trn_loader = torch.utils.data.DataLoader(trn_loader.dataset, batch_size=trn_loader.batch_size, num_workers=trn_loader.num_workers, shuffle=True, drop_last=True)
@@ -266,16 +325,27 @@ class Appr(Inc_Learning_Appr):
         ]
         optimizer, lr_scheduler = self.get_optimizer(parameters_dict if self.pretrained else parameters, t, self.wd)
 
+        # The memorized Gaussians stay fixed while the backbone trains, so build them (and their Cholesky
+        # factors) once per task instead of at every step. The sampling order is unchanged, so the draws are too.
+        pseudo_dists, pseudo_labels = [], None
+        if t > 0 and self.gamma_supcon > 0.0:
+            pseudo_dists = [MultivariateNormal(self.means[c], self.covs[c].clone()) for c in range(self.task_offset[t])]
+            pseudo_labels = torch.arange(self.task_offset[t], device=self.device).repeat_interleave(self.samples_per_class)
+        track_sep = t > 0 and (self.gamma_sep > 0.0 or self.sep_monitor)
+
         for epoch in range(self.nepochs):
             # Rebuild the per-class running statistics used by the separation loss at the
             # start of every epoch, so the regulariser keeps an informative gradient on
             # the backbone throughout training (paper Eq. 5-6 streaming estimate).
-            if t > 0 and self.gamma_sep > 0.0:
+            if track_sep:
                 self._reset_sep_stats(t)
             train_loss, train_kd_loss, valid_loss, valid_kd_loss = [], [], [], []
             train_ac, train_determinant = [], []
             train_sep, train_supcon, train_sep_active = [], [], []
+            sep_extra = defaultdict(list)
             train_hits, val_hits, train_total, val_total = 0, 0, 0, 0
+            self.profiler.sync()
+            epoch_start = time.perf_counter()
             self.model.train()
             criterion.train()
             distiller.train()
@@ -310,37 +380,31 @@ class Appr(Inc_Learning_Appr):
                 # means of all classes seen so far apart in the *current* feature space via
                 # a hinge on their pooled-Mahalanobis distance. Used for t > 0 only, matching
                 # the training procedure (the initial task is trained with L_CE + L_AC).
-                if t > 0 and self.gamma_sep > 0.0:
-                    sep_loss = self.compute_separation_loss(features, targets, t)
-                    total_loss = total_loss + self.gamma_sep * sep_loss
+                if track_sep:
+                    if self.gamma_sep > 0.0:
+                        sep_loss = self.compute_separation_loss(features, targets, t)
+                        total_loss = total_loss + self.gamma_sep * sep_loss
+                    else:  # --sep-monitor with the loss disabled: same statistics, no gradient
+                        with torch.no_grad():
+                            sep_loss = self.compute_separation_loss(features, targets, t)
                     train_sep.append(float(sep_loss))
                     train_sep_active.append(self._sep_active_frac)
+                    for name, value in self._sep_extra.items():
+                        sep_extra[name].append(value)
 
                 # Supervised contrastive loss using pseudo-prototypes from memorized Gaussians
-                if t > 0 and self.gamma_supcon > 0.0:
-                    # number of pseudo samples per old class (paper typically uses 10)
-                    samples_per_class = self.samples_per_class
-                    old_class_count = self.task_offset[t]
-                    if old_class_count > 0:
-                        pseudo_samples = []
-                        pseudo_labels = []
-                        for c in range(old_class_count):
-                            cov = self.covs[c].clone()
-                            mv = MultivariateNormal(self.means[c], cov)
-                            s = mv.sample((samples_per_class,)).to(self.device)
-                            pseudo_samples.append(s)
-                            pseudo_labels.extend([c] * samples_per_class)
-                        pseudo_samples = torch.cat(pseudo_samples, dim=0)
-                        pseudo_labels = torch.tensor(pseudo_labels, device=self.device)
-                        # absolute labels for current mini-batch
-                        abs_targets = targets + self.task_offset[t]
-                        z_img = F.normalize(features, p=2, dim=1)
-                        z_pseudo = F.normalize(pseudo_samples, p=2, dim=1)
-                        z_all = torch.cat([z_img, z_pseudo], dim=0)
-                        labels_all = torch.cat([abs_targets, pseudo_labels], dim=0)
-                        supcon_val = supcon_loss(z_all, labels_all, self.supcon_tau)
-                        total_loss = total_loss + self.gamma_supcon * supcon_val
-                        train_supcon.append(float(supcon_val))
+                # (paper typically uses 10 pseudo samples per old class)
+                if pseudo_dists:
+                    pseudo_samples = torch.cat([mv.sample((self.samples_per_class,)) for mv in pseudo_dists], dim=0)
+                    # absolute labels for current mini-batch
+                    abs_targets = targets + self.task_offset[t]
+                    z_img = F.normalize(features, p=2, dim=1)
+                    z_pseudo = F.normalize(pseudo_samples, p=2, dim=1)
+                    z_all = torch.cat([z_img, z_pseudo], dim=0)
+                    labels_all = torch.cat([abs_targets, pseudo_labels], dim=0)
+                    supcon_val = supcon_loss(z_all, labels_all, self.supcon_tau)
+                    total_loss = total_loss + self.gamma_supcon * supcon_val
+                    train_supcon.append(float(supcon_val))
                             
                 total_loss.backward()
                 torch.nn.utils.clip_grad_norm_(parameters, 1)
@@ -352,6 +416,8 @@ class Appr(Inc_Learning_Appr):
                 train_determinant.append(float(torch.clamp(torch.abs(det), max=1e8)))
                 train_kd_loss.append(float(bsz * kd_loss))
             lr_scheduler.step()
+            self.profiler.sync()
+            epoch_time = time.perf_counter() - epoch_start  # training steps only, validation excluded
 
             val_total = 1e-8
             if epoch % 10 == 9:
@@ -403,8 +469,11 @@ class Appr(Inc_Learning_Appr):
             for name, value in (("loss", train_loss), ("kd", train_kd_loss), ("acc", 100 * train_acc),
                                 ("singularity", train_ac), ("det", train_determinant),
                                 ("sep", train_sep), ("sep_active", train_sep_active),
-                                ("supcon", train_supcon), ("lr", optimizer.param_groups[0]['lr'])):
+                                ("supcon", train_supcon), ("lr", optimizer.param_groups[0]['lr']),
+                                ("epoch_time_s", epoch_time)):
                 self.logger.log_scalar(task=t, iter=step, name=name, value=value, group="backbone")
+            for name, values in sep_extra.items():
+                self.logger.log_scalar(task=t, iter=step, name=f"sep_{name}", value=sum(values) / len(values), group="backbone")
             if val_total > 1:  # validation actually ran this epoch (epoch % 10 == 9)
                 self.logger.log_scalar(task=t, iter=step, name="loss", value=valid_loss, group="valid")
                 self.logger.log_scalar(task=t, iter=step, name="kd", value=valid_kd_loss, group="valid")
@@ -426,6 +495,9 @@ class Appr(Inc_Learning_Appr):
         if n_old > 0:
             self._sep_means[:n_old] = self.means.detach().clone()
             self._sep_covs[:n_old] = self.covs.detach().clone()
+        self._sep_task_of = torch.tensor([bisect.bisect_right(self.task_offset, c) - 1 for c in range(n_seen)],
+                                         device=self.device)
+        self._sep_covs_exact = self._sep_covs.clone() if (self.sep_exact_cov or self.sep_monitor) else None
 
     def compute_separation_loss(self, features, targets, t):
         """Inter-Class Separation Regularization (paper Sec. 3.2, Eq. 5-10).
@@ -444,6 +516,7 @@ class Appr(Inc_Learning_Appr):
         the task-local labels (already offset by -task_offset[t]). Current-task class means
         flow gradients to the backbone; old-class means act as fixed anchors.
         """
+        self._sep_extra = {}
         n_seen = self.task_offset[t + 1]
         if n_seen < 2:
             return torch.tensor(0., device=self.device)
@@ -474,6 +547,14 @@ class Appr(Inc_Learning_Appr):
                 else:
                     new_cov = self._sep_covs[c]
                 self._sep_covs[c] = new_cov.detach()
+            if self._sep_covs_exact is not None:
+                # exact streaming merge (Chan et al.): keeps the between-batch mean-shift term that Eq. 6 drops
+                centered = feats_c.detach() - xbar.detach()
+                delta = (xbar.detach() - prev_mean).unsqueeze(1)
+                scatter = max(n_c - 1.0, 0.0) * self._sep_covs_exact[c] + centered.T @ centered \
+                    + (n_c * n_b / (n_c + n_b)) * (delta @ delta.T)
+                if n_c + n_b >= 2.0:
+                    self._sep_covs_exact[c] = scatter / (n_c + n_b - 1.0)
             self._sep_counts[c] += n_b
 
         # classes usable this step: all old classes (fixed anchors) + current ones seen so far
@@ -482,7 +563,15 @@ class Appr(Inc_Learning_Appr):
             return torch.tensor(0., device=self.device)
         means = torch.stack([diff_means[c] if c in diff_means else self._sep_means[c]
                              for c in valid], dim=0)                          # (V, S)
-        pooled = self._sep_covs[valid].mean(0) + 1e-6 * torch.eye(self.S, device=self.device)  # Eq. 7
+        covs = self._sep_covs_exact if self.sep_exact_cov else self._sep_covs
+        pooled = covs[valid].mean(0) + 1e-6 * torch.eye(self.S, device=self.device)  # Eq. 7
+        if self.sep_monitor:
+            # relative Frobenius error of the Eq. 6 estimate against the exact covariance (current classes, and pooled)
+            def rel(a, b):
+                return torch.linalg.matrix_norm(a - b) / torch.linalg.matrix_norm(b).clamp_min(1e-12)
+            cur = list(diff_means)
+            self._sep_extra["cov_relerr"] = float(rel(self._sep_covs[cur], self._sep_covs_exact[cur]).mean())
+            self._sep_extra["pooled_relerr"] = float(rel(self._sep_covs[valid].mean(0), self._sep_covs_exact[valid].mean(0)))
         try:
             A = means @ torch.linalg.solve(pooled, means.t())                # M Sigma^{-1} M^T, Eq. 8
         except Exception:
@@ -501,6 +590,15 @@ class Appr(Inc_Learning_Appr):
         n_viol = (viol > 0).sum().clamp(min=1)
         loss = viol.sum() / n_viol
         self._sep_active_frac = float((viol > 0).sum()) / max(iu.shape[1], 1)  # for logging
+        # split the pairs into intra-task (both classes from one task) and inter-task pairs
+        task_of = self._sep_task_of[valid]
+        same_task = task_of[iu[0]] == task_of[iu[1]]
+        active = viol > 0
+        for name, mask in (("active_intra", same_task), ("active_inter", ~same_task)):
+            if bool(mask.any()):
+                self._sep_extra[name] = float(active[mask].float().mean())
+        if bool(active.any()):
+            self._sep_extra["viol_inter_share"] = float((active & ~same_task).sum()) / float(active.sum())
         if not torch.isfinite(loss):
             return torch.tensor(0., device=self.device)
         return loss
@@ -641,7 +739,12 @@ class Appr(Inc_Learning_Appr):
                     self.covs[c] = self.shrink_cov(self.covs[c], self.shrink)
                     if self.adaptation_strategy == "diag":
                         self.covs[c] = torch.diag(torch.diag(self.covs[c]))
+        return old_means, old_covs
 
+    def print_adaptation_error(self, old_means, old_covs, trn_loader, val_loader):
+        """Diagnostic only: distance of the memorized Gaussians, before and after adaptation, to the true statistics
+        of the previous task's classes under the new backbone (uses that task's data, never for training)."""
+        with torch.no_grad():
             print("### Adaptation evaluation ###")
             for (subset, loaders) in [("train", self.train_data_loaders), ("val", self.val_data_loaders)]:
                 old_mean_diff, new_mean_diff = [], []
@@ -769,6 +872,7 @@ class Appr(Inc_Learning_Appr):
         tag_acc = Accuracy("multiclass", num_classes=self.means.shape[0])
         taw_acc = Accuracy("multiclass", num_classes=self.classes_in_tasks[t])
         offset = self.task_offset[t]
+        all_targets, all_tag, all_taw = [], [], []
         for images, target in val_loader:
             images = images.to(self.device, non_blocking=True)
             features = self.model(images)
@@ -792,8 +896,35 @@ class Appr(Inc_Learning_Appr):
 
             tag_acc.update(tag_preds.cpu(), target)
             taw_acc.update(taw_preds.cpu(), target)
+            all_targets.append(target.cpu())
+            all_tag.append(tag_preds.cpu())
+            all_taw.append(taw_preds.cpu())
 
+        # kept for the caller, which logs per-sample test predictions (intra- vs inter-task confusions)
+        self.last_eval_predictions = {"targets": torch.cat(all_targets).numpy(), "tag": torch.cat(all_tag).numpy(),
+                                      "taw": torch.cat(all_taw).numpy()}
         return 0, float(taw_acc.compute()), float(tag_acc.compute())
+
+    @torch.no_grad()
+    def log_class_stats(self, t):
+        """Class means and pooled covariance of the evaluation-split features under the current backbone, next to the
+        memorized Gaussians the classifier uses. Analysis only: nothing here feeds back into training."""
+        self.model.eval()
+        # iterating a DataLoader draws from the global RNG, so fork it to leave the training stream untouched
+        devices = [torch.cuda.current_device()] if self.profiler.cuda else []
+        with torch.random.fork_rng(devices=devices):
+            feats, labels = [], []
+            for loader in self.val_data_loaders:
+                for images, targets in loader:
+                    feats.append(self.model(images.to(self.device, non_blocking=True)))
+                    labels.append(targets.to(self.device))
+        feats, labels = torch.cat(feats), torch.cat(labels)
+        classes = range(self.task_offset[-1])
+        means = torch.stack([feats[labels == c].mean(0) for c in classes])
+        pooled = torch.stack([torch.cov(feats[labels == c].T) for c in classes]).mean(0)
+        self.logger.log_arrays("class_stats", t, eval_means=means.cpu().numpy(), eval_pooled_cov=pooled.cpu().numpy(),
+                               mem_means=self.means.cpu().numpy(), mem_pooled_cov=self.covs.mean(0).cpu().numpy(),
+                               task_offset=np.array(self.task_offset), sep_margin=np.array(self.sep_margin))
 
     def train_linear_head(self, t):
         """ This is alternative to Bayes and NMC classifier """
